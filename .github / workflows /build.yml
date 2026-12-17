@@ -1,0 +1,792 @@
+name: Build Ultron APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Write project files
+        run: |
+          set -e
+          mkdir -p proj
+          cd proj
+          mkdir -p app
+          cat > app/build.gradle.kts <<'ULTRON_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.ultron"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.ultron"
+                  minSdk = 28
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'ULTRON_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Ultron"
+                  android:theme="@android:style/Theme.Material.Light">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".VoiceService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+
+                  <service
+                      android:name=".AssistantAccessibilityService"
+                      android:exported="true"
+                      android:label="Ultron"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/example/ultron
+          cat > app/src/main/java/com/example/ultron/AssistantAccessibilityService.kt <<'ULTRON_EOF'
+          package com.example.ultron
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.os.Bundle
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+
+          class AssistantAccessibilityService : AccessibilityService() {
+
+              companion object {
+                  @Volatile
+                  var instance: AssistantAccessibilityService? = null
+              }
+
+              override fun onServiceConnected() {
+                  instance = this
+              }
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              fun scroll(down: Boolean) {
+                  val dm = resources.displayMetrics
+                  val x = dm.widthPixels / 2f
+                  val from = dm.heightPixels * (if (down) 0.7f else 0.3f)
+                  val to = dm.heightPixels * (if (down) 0.3f else 0.7f)
+                  val path = Path().apply { moveTo(x, from); lineTo(x, to) }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0, 300))
+                      .build()
+                  dispatchGesture(gesture, null, null)
+              }
+
+              fun clickText(text: String): Boolean {
+                  val root = rootInActiveWindow ?: return false
+                  for (node in root.findAccessibilityNodeInfosByText(text)) {
+                      var n: AccessibilityNodeInfo? = node
+                      while (n != null && !n.isClickable) n = n.parent
+                      if (n != null && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                  }
+                  return false
+              }
+
+              fun typeText(text: String): Boolean {
+                  val node = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+                  val old = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
+                  val args = Bundle().apply {
+                      putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, old + text)
+                  }
+                  return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/example/ultron
+          cat > app/src/main/java/com/example/ultron/CommandHandler.kt <<'ULTRON_EOF'
+          package com.example.ultron
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.media.AudioManager
+          import android.net.Uri
+          import android.os.BatteryManager
+          import android.provider.AlarmClock
+          import android.provider.ContactsContract
+          import android.provider.MediaStore
+          import android.provider.Settings
+          import java.net.URLEncoder
+          import java.text.SimpleDateFormat
+          import java.util.Calendar
+          import java.util.Date
+          import java.util.Locale
+
+          class CommandHandler(private val ctx: Context) {
+
+              private val aliases = mapOf(
+                  "व्हाट्सएप" to "whatsapp", "व्हाट्सऐप" to "whatsapp", "वाट्सएप" to "whatsapp",
+                  "वॉट्सऐप" to "whatsapp", "व्हॉट्सऐप" to "whatsapp", "यूट्यूब" to "youtube",
+                  "कैमरा" to "camera", "सेटिंग" to "settings", "गैलरी" to "gallery", "फोटो" to "photos",
+                  "क्रोम" to "chrome", "गूगल" to "google", "मैप" to "maps", "जीमेल" to "gmail",
+                  "इंस्टाग्राम" to "instagram", "फेसबुक" to "facebook", "कैलकुलेटर" to "calculator",
+                  "घड़ी" to "clock", "टेलीग्राम" to "telegram", "प्ले स्टोर" to "play store",
+                  "स्नैपचैट" to "snapchat", "स्पॉटिफाई" to "spotify", "फोन" to "phone", "संदेश" to "messages",
+                  "फोनपे" to "phonepe", "पेटीएम" to "paytm", "अमेज़न" to "amazon", "फ्लिपकार्ट" to "flipkart",
+                  "जोमैटो" to "zomato", "स्विगी" to "swiggy"
+              )
+
+              private val kin: Map<String, List<String>> = listOf(
+                  listOf("मम्मी", "माँ", "मां", "मॉम") to listOf("mummy", "mom", "mother", "maa", "मम्मी", "माँ", "मां"),
+                  listOf("पापा", "डैड") to listOf("papa", "dad", "father", "पापा"),
+                  listOf("भैया", "भाई") to listOf("bhaiya", "bhai", "भैया", "भाई"),
+                  listOf("दीदी") to listOf("didi", "दीदी"),
+                  listOf("बीवी", "पत्नी") to listOf("wife", "बीवी"),
+                  listOf("पति") to listOf("husband", "पति")
+              ).flatMap { (keys, vals) -> keys.map { it to vals } }.toMap()
+
+              private val msgRe = Regex(
+                  "^(.+?)\\s+को\\s+(व्हाट्सएप|व्हाट्सऐप|वॉट्सऐप|वाट्सएप|whatsapp|मैसेज|संदेश|message|text|sms|एसएमएस)\\s*(?:पर|में)?\\s*(?:भेजो|भेज दो|लिखो|करो|send)?\\s*(.*)$"
+              )
+
+              private fun has(t: String, vararg keys: String) = keys.any { t.contains(it) }
+
+              private fun strip(t: String, vararg words: String): String {
+                  val w = words.toSet()
+                  return t.split(" ").filter { it.isNotBlank() && it !in w }.joinToString(" ").trim()
+              }
+
+              private fun toAscii(s: String) = buildString {
+                  for (c in s) append(if (c in '०'..'९') '0' + (c - '०') else c)
+              }
+
+              private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+
+              fun handle(raw: String): String {
+                  val t = toAscii(raw.lowercase(Locale.ROOT).trim())
+                  if (t.isEmpty()) return ""
+                  val svc = AssistantAccessibilityService.instance
+
+                  // टॉर्च
+                  if (has(t, "टॉर्च", "टार्च", "torch", "flashlight")) {
+                      return torch(!has(t, "बंद", "बुझा", "off", "ऑफ"))
+                  }
+
+                  // आवाज़
+                  if (has(t, "आवाज", "volume", "वॉल्यूम")) {
+                      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      return when {
+                          has(t, "बढ़ा", "बढा", "ज़्यादा", "ज्यादा", "up", "increase") -> {
+                              repeat(2) { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI) }
+                              "आवाज़ बढ़ा दी"
+                          }
+                          has(t, "कम", "घटा", "down", "low") -> {
+                              repeat(2) { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI) }
+                              "आवाज़ कम कर दी"
+                          }
+                          else -> "आवाज़ बढ़ानी है या कम करनी है?"
+                      }
+                  }
+
+                  // बैटरी
+                  if (has(t, "बैटरी", "battery")) {
+                      val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                      val p = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                      return "बैटरी $p प्रतिशत है"
+                  }
+
+                  // टाइमर
+                  if (has(t, "टाइमर", "timer")) {
+                      var secs = 0
+                      Regex("(\\d+)\\s*(घंटे|घंटा|hour|मिनट|minute|min|सेकंड|सेकण्ड|second|sec)").findAll(t).forEach {
+                          val v = it.groupValues[1].toInt()
+                          val u = it.groupValues[2]
+                          secs += when {
+                              u.startsWith("घंट") || u.startsWith("hour") -> v * 3600
+                              u.startsWith("मिनट") || u.startsWith("min") -> v * 60
+                              else -> v
+                          }
+                      }
+                      if (secs <= 0) return "कितने मिनट का टाइमर लगाना है?"
+                      launch(
+                          Intent(AlarmClock.ACTION_SET_TIMER)
+                              .putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                              .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                      )
+                      return "टाइमर लगा दिया"
+                  }
+
+                  // अलार्म
+                  if (has(t, "अलार्म", "alarm")) {
+                      if (has(t, "दिखाओ", "बंद", "हटा", "delete", "cancel", "show")) {
+                          launch(Intent(AlarmClock.ACTION_SHOW_ALARMS))
+                          return "अलार्म की लिस्ट खोल रहा हूँ"
+                      }
+                      val hm = parseTime(t) ?: return "कितने बजे का अलार्म लगाना है?"
+                      launch(
+                          Intent(AlarmClock.ACTION_SET_ALARM)
+                              .putExtra(AlarmClock.EXTRA_HOUR, hm.first)
+                              .putExtra(AlarmClock.EXTRA_MINUTES, hm.second)
+                              .putExtra(AlarmClock.EXTRA_MESSAGE, "Ultron")
+                              .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                      )
+                      val h12 = if (hm.first % 12 == 0) 12 else hm.first % 12
+                      return "$h12 बजकर ${hm.second} मिनट का अलार्म लगा दिया"
+                  }
+
+                  // समय और तारीख
+                  if (has(t, "कितने बजे", "समय", "टाइम", "time")) {
+                      val c = Calendar.getInstance()
+                      val h = c.get(Calendar.HOUR).let { if (it == 0) 12 else it }
+                      val m = c.get(Calendar.MINUTE)
+                      return if (m == 0) "अभी $h बजे हैं" else "अभी $h बजकर $m मिनट हुए हैं"
+                  }
+                  if (has(t, "तारीख", "date", "कौन सा दिन", "कौन-सा दिन", "आज का दिन", "आज क्या दिन")) {
+                      return "आज " + SimpleDateFormat("EEEE, d MMMM yyyy", Locale("hi", "IN")).format(Date()) + " है"
+                  }
+
+                  // मैसेज / व्हाट्सएप
+                  msgRe.find(t)?.let { m ->
+                      val who = m.groupValues[1].trim()
+                      val medium = m.groupValues[2]
+                      var text = m.groupValues[3].trim()
+                      if (text in setOf("भेजो", "भेज दो", "लिखो", "करो", "send")) text = ""
+                      val digits = who.filter { it in '0'..'9' }
+                      val number = if (digits.length >= 5) digits else lookupContact(who)
+                          ?: return "$who नाम का कॉन्टैक्ट नहीं मिला"
+                      val wa = has(medium, "व्हाट्स", "वॉट्स", "वाट्स", "whatsapp")
+                      return if (wa) {
+                          var n = number.filter { it in '0'..'9' }
+                          if (n.length == 10) n = "91$n"
+                          val uri = Uri.parse("https://wa.me/$n" + if (text.isNotBlank()) "?text=" + enc(text) else "")
+                          if (!launch(Intent(Intent.ACTION_VIEW, uri).setPackage("com.whatsapp"))) {
+                              launch(Intent(Intent.ACTION_VIEW, uri))
+                          }
+                          "$who को व्हाट्सएप खोल रहा हूँ"
+                      } else {
+                          launch(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$number")).putExtra("sms_body", text))
+                          "$who को मैसेज खोल रहा हूँ"
+                      }
+                  }
+
+                  // कॉल
+                  if (has(t, "कॉल", "call", "फोन लगा", "फ़ोन लगा", "फोन मिला")) {
+                      val name = strip(t, "को", "कॉल", "करो", "call", "लगाओ", "फोन", "फ़ोन", "मिलाओ", "लगा", "दो", "कर", "please", "प्लीज")
+                      return call(name)
+                  }
+
+                  // टाइप करना
+                  val typeRe = Regex("^(टाइप करो|टाइप|type|लिखो)\\s*", RegexOption.IGNORE_CASE)
+                  if (typeRe.containsMatchIn(t)) {
+                      val text = t.replace(typeRe, "")
+                      return if (svc?.typeText(text) == true) "लिख दिया" else "लिखने की जगह नहीं मिली"
+                  }
+
+                  // यूट्यूब पर चलाना
+                  if (has(t, "यूट्यूब", "youtube") && has(t, "पर", "play", "चलाओ", "सर्च", "search")) {
+                      val q = strip(t, "यूट्यूब", "youtube", "पर", "चलाओ", "चला", "दो", "play", "search", "सर्च", "करो", "में", "on")
+                      launch(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + enc(q))))
+                      return "यूट्यूब पर $q खोल रहा हूँ"
+                  }
+
+                  // रास्ता और आस-पास
+                  if (has(t, "रास्ता", "नेविगेट", "navigate", "directions")) {
+                      val place = strip(t, "का", "के", "लिए", "रास्ता", "बताओ", "नेविगेट", "करो", "navigate", "to", "directions", "दिखाओ", "चलो", "तक")
+                      launch(Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=" + Uri.encode(place))))
+                      return "$place का रास्ता खोल रहा हूँ"
+                  }
+                  if (has(t, "आसपास", "आस-पास", "आस पास", "nearby", "near me", "पास में", "नज़दीक", "नजदीक")) {
+                      val q = strip(t, "आसपास", "आस-पास", "आस", "पास", "में", "nearby", "near", "me", "नज़दीकी", "नजदीकी", "नज़दीक", "नजदीक", "कहाँ", "कहां", "है", "ढूंढो", "दिखाओ", "के")
+                      launch(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(q))))
+                      return "आस-पास $q खोज रहा हूँ"
+                  }
+
+                  // फोटो खींचना
+                  if (has(t, "फोटो खींच", "फ़ोटो खींच", "सेल्फी", "selfie", "take photo", "take a photo")) {
+                      launch(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA))
+                      return "कैमरा खोल रहा हूँ"
+                  }
+
+                  // वेब सर्च
+                  if (has(t, "सर्च", "search", "खोजो", "ढूंढो", "ढूँढो")) {
+                      val q = strip(t, "सर्च", "search", "करो", "खोजो", "ढूंढो", "ढूँढो", "गूगल", "google", "पर", "में", "for")
+                      launch(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + enc(q))))
+                      return "$q सर्च कर रहा हूँ"
+                  }
+
+                  // स्क्रीन पर बटन दबाना
+                  if (has(t, "क्लिक", "दबाओ", "click", "टैप", "tap", "दबा")) {
+                      val target = strip(t, "पर", "को", "क्लिक", "करो", "दबाओ", "click", "टैप", "tap", "on", "the", "दबा", "दो")
+                      if (target.isEmpty()) return "क्या दबाना है?"
+                      return if (svc?.clickText(target) == true) "$target दबा दिया" else "$target स्क्रीन पर नहीं मिला"
+                  }
+
+                  // सेटिंग्स
+                  if (has(t, "वाईफाई", "वाई-फाई", "वाई फाई", "wifi", "wi-fi")) {
+                      launch(Intent(Settings.ACTION_WIFI_SETTINGS)); return "वाईफाई सेटिंग खोल रहा हूँ"
+                  }
+                  if (has(t, "ब्लूटूथ", "bluetooth")) {
+                      launch(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)); return "ब्लूटूथ सेटिंग खोल रहा हूँ"
+                  }
+
+                  // ऐप खोलना
+                  val openEn = Regex("^(?:open|launch|start|ओपन)\\s+(.+)$").find(t)
+                  val openHi = Regex("^(.+?)\\s*(?:खोलो|खोलिए|खोल दो|खोल दीजिए|चलाओ|चालू करो|ओपन करो|ओपन)$").find(t)
+                  val appName = openEn?.groupValues?.get(1) ?: openHi?.groupValues?.get(1)
+                  if (appName != null) {
+                      val i = findApp(appName) ?: return "$appName ऐप नहीं मिला"
+                      launch(i)
+                      return "$appName खोल रहा हूँ"
+                  }
+
+                  // सिस्टम बटन
+                  fun act(a: Int, ok: String): String =
+                      if (svc?.performGlobalAction(a) == true) ok else "पहले Accessibility चालू करें"
+
+                  return when {
+                      has(t, "स्क्रीनशॉट", "screenshot") -> act(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT, "स्क्रीनशॉट ले लिया")
+                      has(t, "नोटिफिकेशन", "notification") -> act(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS, "नोटिफिकेशन खोल दिए")
+                      has(t, "क्विक सेटिंग", "quick settings") -> act(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS, "क्विक सेटिंग खोल दी")
+                      has(t, "रीसेंट", "recent") -> act(AccessibilityService.GLOBAL_ACTION_RECENTS, "रीसेंट ऐप्स")
+                      has(t, "लॉक", "lock", "स्क्रीन बंद") -> act(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN, "फ़ोन लॉक कर दिया")
+                      has(t, "होम", "home") -> act(AccessibilityService.GLOBAL_ACTION_HOME, "होम स्क्रीन")
+                      has(t, "वापस", "पीछे", "back") -> act(AccessibilityService.GLOBAL_ACTION_BACK, "वापस गया")
+                      has(t, "ऊपर", "scroll up") -> { svc?.scroll(false); "ऊपर स्क्रॉल" }
+                      has(t, "नीचे", "स्क्रॉल", "scroll") -> { svc?.scroll(true); "नीचे स्क्रॉल" }
+                      else -> {
+                          launch(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + enc(t))))
+                          "वेब पर खोज रहा हूँ"
+                      }
+                  }
+              }
+
+              private fun parseTime(t: String): Pair<Int, Int>? {
+                  val d = Regex("(\\d{1,2})(?:[:.](\\d{2}))?").find(t) ?: return null
+                  var h = d.groupValues[1].toInt()
+                  var m = if (d.groupValues[2].isNotEmpty()) d.groupValues[2].toInt() else 0
+                  when {
+                      has(t, "साढ़े", "साढे") -> m = 30
+                      has(t, "सवा") -> m = 15
+                      has(t, "पौने") -> { m = 45; h -= 1 }
+                  }
+                  if (has(t, "शाम", "रात", "दोपहर", " pm", "p.m", "पीएम") && h in 1..11) h += 12
+                  if (has(t, "रात") && h == 12) h = 0
+                  if (has(t, "सुबह", " am", "a.m", "एएम") && h == 12) h = 0
+                  if (h !in 0..23 || m !in 0..59) return null
+                  return h to m
+              }
+
+              private fun launch(i: Intent): Boolean = try {
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  (AssistantAccessibilityService.instance ?: ctx).startActivity(i)
+                  true
+              } catch (e: Exception) {
+                  false
+              }
+
+              private fun normalize(name: String): String {
+                  var n = name.trim()
+                  for ((k, v) in aliases) n = n.replace(k, v)
+                  return n.trim()
+              }
+
+              private fun findApp(name: String): Intent? {
+                  val pm = ctx.packageManager
+                  val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = pm.queryIntentActivities(launcher, 0)
+                  val n = normalize(name)
+                  val hit = apps.firstOrNull { it.loadLabel(pm).toString().lowercase() == n }
+                      ?: apps.firstOrNull {
+                          val l = it.loadLabel(pm).toString().lowercase()
+                          l.length > 2 && (l.contains(n) || n.contains(l))
+                      }
+                  return hit?.activityInfo?.packageName?.let { pm.getLaunchIntentForPackage(it) }
+              }
+
+              private fun torch(on: Boolean): String = try {
+                  val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                  val id = cm.cameraIdList.firstOrNull {
+                      cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                  }
+                  if (id == null) "टॉर्च नहीं मिली" else {
+                      cm.setTorchMode(id, on)
+                      if (on) "टॉर्च चालू" else "टॉर्च बंद"
+                  }
+              } catch (e: Exception) {
+                  "टॉर्च नहीं चली"
+              }
+
+              private fun call(name: String): String {
+                  if (name.isBlank()) return "किसे कॉल करना है?"
+                  val digits = name.filter { it in '0'..'9' }
+                  val number = if (digits.length >= 5) digits else lookupContact(name)
+                  if (number == null) return "$name नाम का कॉन्टैक्ट नहीं मिला"
+                  val granted = ctx.checkSelfPermission(android.Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+                  launch(Intent(if (granted) Intent.ACTION_CALL else Intent.ACTION_DIAL, Uri.parse("tel:$number")))
+                  return "$name को कॉल लगा रहा हूँ"
+              }
+
+              private fun lookupContact(name: String): String? {
+                  if (ctx.checkSelfPermission(android.Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
+                  val phone = ContactsContract.CommonDataKinds.Phone
+                  val candidates = (listOf(name) + (kin[name] ?: emptyList())).distinct()
+                  for (c in candidates) {
+                      ctx.contentResolver.query(
+                          phone.CONTENT_URI, arrayOf(phone.NUMBER),
+                          "${phone.DISPLAY_NAME} LIKE ?", arrayOf("%$c%"), null
+                      )?.use { cur -> if (cur.moveToFirst()) return cur.getString(0) }
+                  }
+                  return null
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/example/ultron
+          cat > app/src/main/java/com/example/ultron/MainActivity.kt <<'ULTRON_EOF'
+          package com.example.ultron
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+
+              private val help = """
+          हर कमांड से पहले बोलें: “अल्ट्रॉन”
+          (या सिर्फ़ “अल्ट्रॉन” बोलें, वो “हाँ, बोलिए” कहेगा, फिर कमांड बोलें)
+
+          • “अल्ट्रॉन, व्हाट्सएप खोलो”
+          • “अल्ट्रॉन, मम्मी को कॉल करो”
+          • “अल्ट्रॉन, मम्मी को व्हाट्सएप पर लिखो मैं आ रहा हूँ”
+          • “अल्ट्रॉन, सुबह साढ़े छह बजे का अलार्म लगाओ”
+          • “अल्ट्रॉन, 10 मिनट का टाइमर”
+          • “अल्ट्रॉन, यूट्यूब पर भजन चलाओ”
+          • “अल्ट्रॉन, आस-पास पेट्रोल पंप”
+          • “अल्ट्रॉन, दिल्ली का रास्ता बताओ”
+          • “अल्ट्रॉन, टॉर्च चालू” / “आवाज़ बढ़ाओ”
+          • “अल्ट्रॉन, वापस” / “होम” / “नीचे” / “ऊपर”
+          • “अल्ट्रॉन, भेजें पर क्लिक करो” / “टाइप करो नमस्ते”
+          • “अल्ट्रॉन, कितने बजे हैं” / “बैटरी कितनी है”
+          • “अल्ट्रॉन, स्क्रीनशॉट” / “फ़ोन लॉक करो”
+          • बाकी कुछ भी बोलेंगे तो गूगल पर खोज देगा
+              """.trimIndent()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad, pad, pad)
+                  }
+
+                  fun btn(label: String, onClick: () -> Unit) {
+                      root.addView(Button(this).apply {
+                          text = label
+                          setOnClickListener { onClick() }
+                      })
+                  }
+
+                  root.addView(TextView(this).apply { text = "ULTRON"; textSize = 26f })
+
+                  btn("1. माइक, कॉन्टैक्ट्स, कॉल की परमिशन दो") {
+                      requestPermissions(
+                          arrayOf(
+                              android.Manifest.permission.RECORD_AUDIO,
+                              android.Manifest.permission.READ_CONTACTS,
+                              android.Manifest.permission.CALL_PHONE,
+                              "android.permission.POST_NOTIFICATIONS"
+                          ), 1
+                      )
+                  }
+                  btn("2. Accessibility में Ultron चालू करो") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+                  btn("3. 'Display over other apps' की परमिशन दो") {
+                      startActivity(
+                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                      )
+                  }
+                  btn("4. बैटरी: Ultron को Unrestricted करो") {
+                      startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                  }
+                  btn("5. सुनना शुरू करो") {
+                      startForegroundService(Intent(this, VoiceService::class.java))
+                  }
+                  btn("सुनना बंद करो") {
+                      stopService(Intent(this, VoiceService::class.java))
+                  }
+                  root.addView(TextView(this).apply { text = help; setPadding(0, pad, 0, 0) })
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/example/ultron
+          cat > app/src/main/java/com/example/ultron/VoiceService.kt <<'ULTRON_EOF'
+          package com.example.ultron
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import java.util.Locale
+
+          class VoiceService : Service(), RecognitionListener {
+
+              private var recognizer: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private lateinit var commands: CommandHandler
+              private val main = Handler(Looper.getMainLooper())
+              private var active = false
+              private var awakeUntil = 0L
+
+              // "अल्ट्रॉन", "अल्ट्रोन", "Ultron" वगैरह पकड़ने के लिए
+              private val wakeRe = Regex("(अल्ट्र|ऑल्ट्र|ओल्ट्र|ultr|altr)\\S*")
+              private val fillers = setOf("हे", "hey", "ok", "okay", "ओके", "अरे", "सुनो")
+
+              private val srIntent by lazy {
+                  Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                      putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                  }
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  commands = CommandHandler(this)
+                  tts = TextToSpeech(this) { status ->
+                      if (status == TextToSpeech.SUCCESS) tts?.language = Locale("hi", "IN")
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val channelId = "ultron"
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(
+                      NotificationChannel(channelId, "Ultron", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val n = Notification.Builder(this, channelId)
+                      .setContentTitle("Ultron सुन रहा है")
+                      .setContentText("बोलिए: “अल्ट्रॉन, …”")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  } else {
+                      startForeground(1, n)
+                  }
+                  if (!active) {
+                      active = true
+                      listen()
+                  }
+                  return START_STICKY
+              }
+
+              private fun say(s: String) {
+                  tts?.speak(s, TextToSpeech.QUEUE_FLUSH, null, "ultron")
+              }
+
+              private fun listen() {
+                  if (!active) return
+                  recognizer?.destroy()
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                      setRecognitionListener(this@VoiceService)
+                      startListening(srIntent)
+                  }
+              }
+
+              override fun onResults(results: Bundle?) {
+                  val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                      ?.firstOrNull().orEmpty()
+                  val t = text.lowercase(Locale.ROOT).trim()
+                  var delay = 300L
+                  if (t.isNotEmpty()) {
+                      val now = System.currentTimeMillis()
+                      val m = wakeRe.find(t)
+                      val cmd: String? = when {
+                          m != null -> t.removeRange(m.range).split(" ")
+                              .filter { it.isNotBlank() && it !in fillers }.joinToString(" ")
+                          now < awakeUntil -> t
+                          else -> null
+                      }
+                      if (cmd != null) {
+                          if (cmd.isBlank()) {
+                              awakeUntil = now + 8000
+                              say("हाँ, बोलिए")
+                              delay = 1600L
+                          } else {
+                              awakeUntil = 0L
+                              val reply = commands.handle(cmd)
+                              if (reply.isNotEmpty()) {
+                                  say(reply)
+                                  delay = 2000L
+                              }
+                          }
+                      }
+                  }
+                  main.postDelayed({ listen() }, delay)
+              }
+
+              override fun onError(error: Int) {
+                  if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                      stopSelf()
+                      return
+                  }
+                  val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 2000L else 400L
+                  main.postDelayed({ listen() }, delay)
+              }
+
+              override fun onDestroy() {
+                  active = false
+                  main.removeCallbacksAndMessages(null)
+                  recognizer?.destroy()
+                  tts?.shutdown()
+                  super.onDestroy()
+              }
+
+              override fun onReadyForSpeech(params: Bundle?) {}
+              override fun onBeginningOfSpeech() {}
+              override fun onRmsChanged(rmsdB: Float) {}
+              override fun onBufferReceived(buffer: ByteArray?) {}
+              override fun onEndOfSpeech() {}
+              override fun onPartialResults(partialResults: Bundle?) {}
+              override fun onEvent(eventType: Int, params: Bundle?) {}
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'ULTRON_EOF'
+          <resources>
+              <string name="accessibility_desc">Ultron आपकी आवाज़ से स्क्रीन पर टैप, स्क्रॉल, बैक और होम जैसे काम करता है।</string>
+          </resources>
+          ULTRON_EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'ULTRON_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/accessibility_desc"
+              android:notificationTimeout="100" />
+          ULTRON_EOF
+          cat > build.gradle.kts <<'ULTRON_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          ULTRON_EOF
+          cat > gradle.properties <<'ULTRON_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          ULTRON_EOF
+          cat > settings.gradle.kts <<'ULTRON_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Ultron"
+          include(":app")
+          ULTRON_EOF
+      - name: Build APK
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ultron-apk
+          path: proj/app/build/outputs/apk/debug/app-debug.apk
