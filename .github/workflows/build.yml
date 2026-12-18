@@ -444,7 +444,8 @@ jobs:
 
               private fun launch(i: Intent): Boolean = try {
                   i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                  (AssistantAccessibilityService.instance ?: ctx).startActivity(i)
+                  val starter: Context = AssistantAccessibilityService.instance ?: ctx
+                  starter.startActivity(i)
                   true
               } catch (e: Exception) {
                   false
@@ -494,13 +495,21 @@ jobs:
 
               private fun lookupContact(name: String): String? {
                   if (ctx.checkSelfPermission(android.Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
-                  val phone = ContactsContract.CommonDataKinds.Phone
                   val candidates = (listOf(name) + (kin[name] ?: emptyList())).distinct()
                   for (c in candidates) {
-                      ctx.contentResolver.query(
-                          phone.CONTENT_URI, arrayOf(phone.NUMBER),
-                          "${phone.DISPLAY_NAME} LIKE ?", arrayOf("%$c%"), null
-                      )?.use { cur -> if (cur.moveToFirst()) return cur.getString(0) }
+                      val cur = ctx.contentResolver.query(
+                          ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                          arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                          ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
+                          arrayOf("%" + c + "%"),
+                          null
+                      )
+                      if (cur != null) {
+                          var found: String? = null
+                          if (cur.moveToFirst()) found = cur.getString(0)
+                          cur.close()
+                          if (found != null) return found
+                      }
                   }
                   return null
               }
